@@ -1,0 +1,6 @@
+feedparser
+flask
+openpyxl
+requests
+pypdf
+python-docx

@@ -1,0 +1,22 @@
+# Database & logs (generated at runtime)
+jobs.db
+fetch_errors.log
+fetch_cron.log
+
+# Uploaded resumes (personal data)
+uploads/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+venv/
+.venv/
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
+*.swp
