@@ -47,6 +47,56 @@ Then open **http://localhost:5000**
 | `jobs.db` | SQLite database (created after first fetch) |
 | `fetch_errors.log` | Failed feed log (created after first fetch) |
 
+## Firecrawl Scraping
+
+In addition to RSS feeds, JobAgent can scrape 36 job boards directly using [Firecrawl](https://www.firecrawl.dev).
+
+### Get an API key
+Sign up at **https://www.firecrawl.dev** — free tier available.
+
+### CLI usage
+```bash
+# Basic — scrape all 36 boards for "AI Engineer" remote jobs
+python firecrawl_scraper.py --api-key fc-YOUR_KEY --job-title "AI Engineer" --location "remote" --limit 25
+
+# Multiple titles, specific sites
+python firecrawl_scraper.py --job-title "AI Engineer, ML Engineer, Backend Engineer" \
+    --location "Atlanta, GA" --limit 10 --sites "greenhouse.io,lever.co,openai.com"
+
+# Disable Ollama pre-filtering
+python firecrawl_scraper.py --job-title "Software Engineer" --location "remote" --use-ollama false
+```
+
+**Flags:**
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--api-key` | saved | Firecrawl API key (saved to `.firecrawl_config.json` after first use) |
+| `--job-title` | `Software Engineer` | Comma-separated job titles to search |
+| `--location` | `remote` | `remote`, `any`, or a city/state like `Atlanta, GA` |
+| `--limit` | `25` | Max jobs per site (1–100) |
+| `--sites` | all | Comma-separated site slugs to target |
+| `--use-ollama` | `true` | Pre-rank sites with local Ollama llama3.1 |
+
+### Ollama pre-filtering
+If Ollama is running locally with `llama3.1`, the scraper asks it to rank the 36 job boards by relevance to your job title and location before making any Firecrawl API calls — saving credits and surfacing better results first.
+
+Start Ollama (if not already running):
+```bash
+ollama run llama3.1
+```
+
+### Dashboard integration
+Click **🔥 Scrape Job Boards** in the top nav to open the Firecrawl panel — configure your search and watch live progress without leaving the browser. Results appear in the job feed automatically after the scrape completes.
+
+### Files created
+| File | Purpose |
+|------|---------|
+| `firecrawl_scraper.py` | Scraper CLI — Firecrawl + Ollama pipeline |
+| `.firecrawl_config.json` | Saved API key and last-used settings |
+| `firecrawl_errors.log` | Per-site error log |
+
+---
+
 ## Re-fetching / Scheduling
 
 Re-run `python fetch_jobs.py` at any time to refresh. To schedule it every 6 hours on macOS:

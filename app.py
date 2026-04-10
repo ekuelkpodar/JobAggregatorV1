@@ -13,6 +13,19 @@ import threading
 import time
 from datetime import datetime, timezone
 
+# PDF / DOCX export
+try:
+    from fpdf import FPDF
+    _FPDF_OK = True
+except ImportError:
+    _FPDF_OK = False
+
+try:
+    import docx as _docx_mod
+    _DOCX_OK = True
+except ImportError:
+    _DOCX_OK = False
+
 import requests
 from flask import Flask, Response, jsonify, render_template_string, request
 
@@ -539,6 +552,329 @@ def api_match_clear():
     return jsonify({"status": "ok"})
 
 
+# ── Job Application Profile ───────────────────────────────────────────────────
+def _ensure_profile_table():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS app_profile (
+            id         INTEGER PRIMARY KEY,
+            data       TEXT,
+            updated_at TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+@app.route("/api/profile", methods=["GET"])
+def api_profile_get():
+    if not os.path.exists(DB_PATH):
+        return jsonify({"profile": None})
+    _ensure_profile_table()
+    conn = sqlite3.connect(DB_PATH)
+    row  = conn.execute("SELECT data, updated_at FROM app_profile ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"profile": None})
+    try:
+        return jsonify({"profile": json.loads(row[0]), "updated_at": row[1]})
+    except Exception:
+        return jsonify({"profile": None})
+
+
+@app.route("/api/profile", methods=["POST"])
+def api_profile_save():
+    data = request.get_json(force=True, silent=True) or {}
+    if not data:
+        return jsonify({"error": "No data provided"}), 400
+    ensure_schema()
+    _ensure_profile_table()
+    now = datetime.now(timezone.utc).isoformat()
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("DELETE FROM app_profile")
+    conn.execute("INSERT INTO app_profile (data, updated_at) VALUES (?,?)",
+                 (json.dumps(data), now))
+    conn.commit()
+    conn.close()
+    return jsonify({"status": "ok", "updated_at": now})
+
+
+def _build_profile_pdf(profile: dict) -> bytes:
+    """Render the job application profile as a PDF and return bytes."""
+    from fpdf import FPDF
+
+    class PDF(FPDF):
+        def header(self):
+            self.set_font("Helvetica", "B", 16)
+            self.set_text_color(99, 102, 241)
+            self.cell(0, 10, "Job Application Profile", ln=True, align="C")
+            self.set_text_color(148, 163, 184)
+            self.set_font("Helvetica", "", 9)
+            self.cell(0, 6, f"Generated {datetime.now().strftime('%B %d, %Y')}", ln=True, align="C")
+            self.set_draw_color(42, 45, 58)
+            self.line(10, self.get_y() + 2, 200, self.get_y() + 2)
+            self.ln(6)
+
+        def section(self, title):
+            self.set_font("Helvetica", "B", 11)
+            self.set_text_color(99, 102, 241)
+            self.cell(0, 8, title, ln=True)
+            self.set_text_color(226, 232, 240)
+
+        def field(self, label, value):
+            if not value:
+                return
+            self.set_font("Helvetica", "B", 9)
+            self.set_text_color(148, 163, 184)
+            self.cell(55, 6, label + ":", ln=False)
+            self.set_font("Helvetica", "", 9)
+            self.set_text_color(226, 232, 240)
+            self.multi_cell(0, 6, str(value))
+
+    pdf = PDF()
+    pdf.set_margins(14, 14, 14)
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.set_fill_color(15, 17, 23)
+    pdf.add_page()
+    pdf.set_text_color(226, 232, 240)
+
+    sections = _profile_sections()
+    for sec in sections:
+        pdf.section(sec["title"])
+        for group in sec.get("groups", []):
+            for field in group.get("fields", []):
+                key = field["key"]
+                val = profile.get(key, "")
+                if val:
+                    pdf.field(field["label"], val)
+        pdf.ln(3)
+
+    return pdf.output(dest="S").encode("latin-1")
+
+
+def _build_profile_docx(profile: dict) -> bytes:
+    """Render the job application profile as a .docx and return bytes."""
+    import docx
+    from docx.shared import Pt, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    doc = docx.Document()
+
+    # Title
+    title = doc.add_heading("Job Application Profile", 0)
+    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    sub = doc.add_paragraph(f"Generated {datetime.now().strftime('%B %d, %Y')}")
+    sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    sub.runs[0].font.color.rgb = RGBColor(0x94, 0xa3, 0xb8)
+
+    sections = _profile_sections()
+    for sec in sections:
+        doc.add_heading(sec["title"], level=1)
+        for group in sec.get("groups", []):
+            for field in group.get("fields", []):
+                key = field["key"]
+                val = profile.get(key, "")
+                if val:
+                    p = doc.add_paragraph()
+                    run_lbl = p.add_run(field["label"] + ": ")
+                    run_lbl.bold = True
+                    p.add_run(str(val))
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def _profile_sections() -> list:
+    """Canonical list of all profile sections and their fields."""
+    return [
+        {
+            "title": "1. Basic Personal Info",
+            "groups": [{"fields": [
+                {"key": "full_name",   "label": "Full Name",       "type": "text"},
+                {"key": "email",       "label": "Email",           "type": "email"},
+                {"key": "phone",       "label": "Phone",           "type": "tel"},
+                {"key": "city",        "label": "City",            "type": "text"},
+                {"key": "state",       "label": "State / Province","type": "text"},
+                {"key": "country",     "label": "Country",         "type": "text"},
+                {"key": "linkedin",    "label": "LinkedIn URL",    "type": "url"},
+                {"key": "portfolio",   "label": "Portfolio / Website","type": "url"},
+                {"key": "github",      "label": "GitHub URL",      "type": "url"},
+            ]}],
+        },
+        {
+            "title": "2. Work Eligibility & Logistics",
+            "groups": [{"fields": [
+                {"key": "authorized",       "label": "Authorized to work?",    "type": "select",
+                 "options": ["Yes", "No"]},
+                {"key": "visa_sponsorship",  "label": "Need visa sponsorship?", "type": "select",
+                 "options": ["No", "Now", "Future"]},
+                {"key": "remote_willing",    "label": "Willing to work remotely?","type": "select",
+                 "options": ["Yes – fully remote", "Yes – hybrid", "No – onsite only", "Flexible"]},
+                {"key": "relocate",          "label": "Willing to relocate?",   "type": "select",
+                 "options": ["Yes", "No", "Maybe"]},
+                {"key": "start_date",        "label": "Available start date",   "type": "text"},
+            ]}],
+        },
+        {
+            "title": "3. Work History",
+            "groups": [
+                {"label": "Position 1", "prefix": "work1_", "fields": [
+                    {"key": "work1_title",   "label": "Job Title",       "type": "text"},
+                    {"key": "work1_company", "label": "Company",         "type": "text"},
+                    {"key": "work1_start",   "label": "Start Date",      "type": "text"},
+                    {"key": "work1_end",     "label": "End Date",        "type": "text"},
+                    {"key": "work1_manager", "label": "Manager Name",    "type": "text"},
+                    {"key": "work1_duties",  "label": "Responsibilities","type": "textarea"},
+                ]},
+                {"label": "Position 2", "prefix": "work2_", "fields": [
+                    {"key": "work2_title",   "label": "Job Title",       "type": "text"},
+                    {"key": "work2_company", "label": "Company",         "type": "text"},
+                    {"key": "work2_start",   "label": "Start Date",      "type": "text"},
+                    {"key": "work2_end",     "label": "End Date",        "type": "text"},
+                    {"key": "work2_manager", "label": "Manager Name",    "type": "text"},
+                    {"key": "work2_duties",  "label": "Responsibilities","type": "textarea"},
+                ]},
+            ],
+        },
+        {
+            "title": "4. Education",
+            "groups": [
+                {"label": "Degree 1", "fields": [
+                    {"key": "edu1_school",  "label": "School",          "type": "text"},
+                    {"key": "edu1_degree",  "label": "Degree / Major",  "type": "text"},
+                    {"key": "edu1_grad",    "label": "Graduation Date", "type": "text"},
+                    {"key": "edu1_gpa",     "label": "GPA (optional)",  "type": "text"},
+                ]},
+                {"label": "Degree 2", "fields": [
+                    {"key": "edu2_school",  "label": "School",          "type": "text"},
+                    {"key": "edu2_degree",  "label": "Degree / Major",  "type": "text"},
+                    {"key": "edu2_grad",    "label": "Graduation Date", "type": "text"},
+                    {"key": "edu2_gpa",     "label": "GPA (optional)",  "type": "text"},
+                ]},
+            ],
+        },
+        {
+            "title": "5. Skills & Qualifications",
+            "groups": [{"fields": [
+                {"key": "tech_skills",    "label": "Technical Skills",    "type": "textarea"},
+                {"key": "soft_skills",    "label": "Soft Skills",         "type": "textarea"},
+                {"key": "certifications", "label": "Licenses / Certs",    "type": "textarea"},
+            ]}],
+        },
+        {
+            "title": "6. Screening Questions",
+            "groups": [{"fields": [
+                {"key": "why_company",   "label": "Why do you want to work here?",            "type": "textarea"},
+                {"key": "project_desc",  "label": "Describe a relevant project or experience","type": "textarea"},
+                {"key": "role_specific", "label": "Role-specific answer (if applicable)",     "type": "textarea"},
+            ]}],
+        },
+        {
+            "title": "7. Portfolio / Work Samples",
+            "groups": [{"fields": [
+                {"key": "portfolio_link1", "label": "Link 1 (GitHub / site)",    "type": "url"},
+                {"key": "portfolio_link2", "label": "Link 2 (project / article)","type": "url"},
+                {"key": "portfolio_notes", "label": "Notes on work samples",     "type": "textarea"},
+            ]}],
+        },
+        {
+            "title": "8. References",
+            "groups": [
+                {"label": "Reference 1", "fields": [
+                    {"key": "ref1_name",  "label": "Name",         "type": "text"},
+                    {"key": "ref1_title", "label": "Title",         "type": "text"},
+                    {"key": "ref1_email", "label": "Email",         "type": "email"},
+                    {"key": "ref1_phone", "label": "Phone",         "type": "tel"},
+                ]},
+                {"label": "Reference 2", "fields": [
+                    {"key": "ref2_name",  "label": "Name",         "type": "text"},
+                    {"key": "ref2_title", "label": "Title",         "type": "text"},
+                    {"key": "ref2_email", "label": "Email",         "type": "email"},
+                    {"key": "ref2_phone", "label": "Phone",         "type": "tel"},
+                ]},
+                {"label": "Reference 3", "fields": [
+                    {"key": "ref3_name",  "label": "Name",         "type": "text"},
+                    {"key": "ref3_title", "label": "Title",         "type": "text"},
+                    {"key": "ref3_email", "label": "Email",         "type": "email"},
+                    {"key": "ref3_phone", "label": "Phone",         "type": "tel"},
+                ]},
+            ],
+        },
+        {
+            "title": "9. EEO Info (Optional)",
+            "groups": [{"fields": [
+                {"key": "gender",          "label": "Gender (optional)",         "type": "text"},
+                {"key": "ethnicity",       "label": "Race / Ethnicity (optional)","type": "text"},
+                {"key": "veteran_status",  "label": "Veteran status",            "type": "select",
+                 "options": ["Prefer not to say", "Not a veteran", "Veteran", "Active duty"]},
+                {"key": "disability",      "label": "Disability status",         "type": "select",
+                 "options": ["Prefer not to say", "No disability", "Yes, disability"]},
+            ]}],
+        },
+        {
+            "title": "10. Background & Compliance",
+            "groups": [{"fields": [
+                {"key": "background_check", "label": "Consent to background check?","type": "select",
+                 "options": ["Yes", "No"]},
+                {"key": "criminal_history", "label": "Any criminal history to disclose?","type": "select",
+                 "options": ["No", "Yes – will discuss"]},
+                {"key": "drug_screening",   "label": "Drug screening acknowledgment","type": "select",
+                 "options": ["Acknowledged", "Not applicable"]},
+            ]}],
+        },
+        {
+            "title": "11. Compensation Expectations",
+            "groups": [{"fields": [
+                {"key": "desired_salary",  "label": "Desired salary range",  "type": "text"},
+                {"key": "current_salary",  "label": "Current salary (optional)","type": "text"},
+                {"key": "comp_notes",      "label": "Compensation notes",    "type": "textarea"},
+            ]}],
+        },
+        {
+            "title": "12. Assessments",
+            "groups": [{"fields": [
+                {"key": "assessment_notes", "label": "Assessment experience / notes","type": "textarea"},
+            ]}],
+        },
+    ]
+
+
+@app.route("/api/profile/export/<fmt>")
+def api_profile_export(fmt):
+    if fmt not in ("pdf", "docx"):
+        return jsonify({"error": "Format must be pdf or docx"}), 400
+    if not os.path.exists(DB_PATH):
+        return jsonify({"error": "No profile saved yet"}), 404
+    _ensure_profile_table()
+    conn = sqlite3.connect(DB_PATH)
+    row  = conn.execute("SELECT data FROM app_profile ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"error": "No profile saved yet"}), 404
+    profile = json.loads(row[0])
+
+    if fmt == "pdf":
+        if not _FPDF_OK:
+            return jsonify({"error": "fpdf2 not installed"}), 500
+        data     = _build_profile_pdf(profile)
+        mimetype = "application/pdf"
+        filename = "job_application_profile.pdf"
+    else:
+        if not _DOCX_OK:
+            return jsonify({"error": "python-docx not installed"}), 500
+        data     = _build_profile_docx(profile)
+        mimetype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        filename = "job_application_profile.docx"
+
+    return Response(
+        data,
+        mimetype=mimetype,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # HTML Template
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -714,6 +1050,37 @@ header{
   .jobs-grid{grid-template-columns:1fr}
   .progress-panel{width:calc(100vw - 32px)}
 }
+
+/* ── Job Application Profile modal ── */
+.prof-modal{max-width:760px;max-height:92vh;overflow-y:auto;padding:24px 28px}
+.prof-modal::-webkit-scrollbar{width:4px}
+.prof-modal::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px}
+.prof-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:20px;border-bottom:1px solid var(--border);padding-bottom:10px}
+.prof-tab{padding:5px 13px;border-radius:6px 6px 0 0;font-size:.77rem;font-weight:600;cursor:pointer;background:transparent;border:1px solid transparent;color:var(--muted);white-space:nowrap;transition:all .15s}
+.prof-tab:hover{color:var(--text);background:var(--surface2)}
+.prof-tab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.prof-section{display:none}
+.prof-section.active{display:block}
+.prof-sec-title{font-size:.88rem;font-weight:700;color:var(--accent2);margin-bottom:14px}
+.prof-group{margin-bottom:18px}
+.prof-group-label{font-size:.7rem;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin-bottom:8px;padding:4px 8px;background:var(--bg);border-radius:4px;display:inline-block}
+.prof-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.prof-grid.full{grid-template-columns:1fr}
+.prof-field{display:flex;flex-direction:column;gap:4px}
+.prof-field label{font-size:.73rem;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.prof-field input,.prof-field select,.prof-field textarea{padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:7px;color:var(--text);font-size:.82rem;outline:none;transition:border-color .15s;font-family:inherit;resize:vertical}
+.prof-field input:focus,.prof-field select:focus,.prof-field textarea:focus{border-color:var(--accent)}
+.prof-field textarea{min-height:72px}
+.prof-actions{display:flex;gap:10px;align-items:center;justify-content:flex-end;margin-top:18px;padding-top:14px;border-top:1px solid var(--border);flex-wrap:wrap}
+.prof-save-note{font-size:.75rem;color:var(--green);display:none}
+.export-btns{display:flex;gap:7px}
+.ebtn{padding:7px 14px;border-radius:7px;font-size:.8rem;font-weight:600;cursor:pointer;border:1px solid var(--border);background:var(--bg);color:var(--muted);transition:all .15s}
+.ebtn:hover{border-color:var(--accent2);color:var(--text)}
+.ebtn.pdf{border-color:#ef4444;color:#ef4444}
+.ebtn.pdf:hover{background:rgba(239,68,68,.1)}
+.ebtn.docx{border-color:#3b82f6;color:#3b82f6}
+.ebtn.docx:hover{background:rgba(59,130,246,.1)}
+
 </style>
 </head>
 <body>
@@ -746,7 +1113,12 @@ header{
       <span id="match-icon">✦</span> Find AI Matches
     </button>
 
-    {% if has_scores %}
+    <!-- Job Application Profile -->
+    <button class="hbtn hbtn-outline" id="profile-btn" onclick="openProfileModal()">
+      📋 Application Profile
+    </button>
+
+{% if has_scores %}
     <button class="hbtn hbtn-outline" style="font-size:.75rem" onclick="clearScores()">
       ✕ Clear Scores
     </button>
@@ -879,6 +1251,33 @@ header{
     <div class="modal-actions">
       <button class="mbtn mbtn-cancel" onclick="closeResumeModal()">Cancel</button>
       <button class="mbtn mbtn-primary" id="upload-btn" onclick="uploadResume()" disabled>Upload & Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════ JOB APPLICATION PROFILE MODAL ══════════════════════ -->
+<div class="overlay" id="prof-overlay" style="display:none" onclick="if(event.target===this)closeProfileModal()">
+  <div class="modal prof-modal">
+    <button class="modal-close" onclick="closeProfileModal()">×</button>
+    <h2>📋 Job Application Profile</h2>
+    <p style="font-size:.78rem;color:var(--muted);margin-bottom:14px">
+      Fill in the info companies ask for <em>beyond</em> your resume. Save once — export any time as PDF or Word.
+    </p>
+
+    <!-- Tab bar (built by JS) -->
+    <div class="prof-tabs" id="prof-tabs"></div>
+
+    <!-- Section panels (built by JS) -->
+    <div id="prof-sections"></div>
+
+    <div class="prof-actions">
+      <span class="prof-save-note" id="prof-save-note">✓ Saved!</span>
+      <div class="export-btns">
+        <button class="ebtn pdf" onclick="exportProfile('pdf')">⬇ Download PDF</button>
+        <button class="ebtn docx" onclick="exportProfile('docx')">⬇ Download Word</button>
+      </div>
+      <button class="mbtn mbtn-cancel" onclick="closeProfileModal()">Close</button>
+      <button class="mbtn mbtn-primary" onclick="saveProfile()">💾 Save Profile</button>
     </div>
   </div>
 </div>
@@ -1199,6 +1598,260 @@ function fetchAndApplyScores(){
     document.getElementById('score-filter-sec').style.display='';
     // Re-render
     applyFilters();
+  });
+}
+
+// ── Job Application Profile ───────────────────────────────────────────────────
+const PROF_SECTIONS = [
+  { id:'s1', tab:'Personal Info', title:'1. Basic Personal Info',
+    groups:[{fields:[
+      {key:'full_name',  label:'Full Name',          type:'text'},
+      {key:'email',      label:'Email Address',       type:'email'},
+      {key:'phone',      label:'Phone Number',        type:'tel'},
+      {key:'city',       label:'City',                type:'text'},
+      {key:'state',      label:'State / Province',    type:'text'},
+      {key:'country',    label:'Country',             type:'text'},
+      {key:'linkedin',   label:'LinkedIn URL',        type:'url'},
+      {key:'portfolio',  label:'Portfolio / Website', type:'url'},
+      {key:'github',     label:'GitHub URL',          type:'url'},
+    ]}]
+  },
+  { id:'s2', tab:'Eligibility', title:'2. Work Eligibility & Logistics',
+    groups:[{fields:[
+      {key:'authorized',      label:'Authorized to work?',     type:'select', options:['Yes','No']},
+      {key:'visa_sponsorship', label:'Need visa sponsorship?', type:'select', options:['No','Now','Future']},
+      {key:'remote_willing',  label:'Remote / hybrid?',        type:'select', options:['Yes – fully remote','Yes – hybrid','No – onsite only','Flexible']},
+      {key:'relocate',        label:'Willing to relocate?',    type:'select', options:['Yes','No','Maybe']},
+      {key:'start_date',      label:'Available start date',    type:'text'},
+    ]}]
+  },
+  { id:'s3', tab:'Work History', title:'3. Work History',
+    groups:[
+      {label:'Position 1', fields:[
+        {key:'work1_title',   label:'Job Title',        type:'text'},
+        {key:'work1_company', label:'Company',          type:'text'},
+        {key:'work1_start',   label:'Start Date',       type:'text'},
+        {key:'work1_end',     label:'End Date',         type:'text'},
+        {key:'work1_manager', label:'Manager Name',     type:'text'},
+        {key:'work1_duties',  label:'Responsibilities', type:'textarea', full:true},
+      ]},
+      {label:'Position 2', fields:[
+        {key:'work2_title',   label:'Job Title',        type:'text'},
+        {key:'work2_company', label:'Company',          type:'text'},
+        {key:'work2_start',   label:'Start Date',       type:'text'},
+        {key:'work2_end',     label:'End Date',         type:'text'},
+        {key:'work2_manager', label:'Manager Name',     type:'text'},
+        {key:'work2_duties',  label:'Responsibilities', type:'textarea', full:true},
+      ]},
+    ]
+  },
+  { id:'s4', tab:'Education', title:'4. Education',
+    groups:[
+      {label:'Degree 1', fields:[
+        {key:'edu1_school', label:'School',          type:'text'},
+        {key:'edu1_degree', label:'Degree / Major',  type:'text'},
+        {key:'edu1_grad',   label:'Graduation Date', type:'text'},
+        {key:'edu1_gpa',    label:'GPA (optional)',  type:'text'},
+      ]},
+      {label:'Degree 2', fields:[
+        {key:'edu2_school', label:'School',          type:'text'},
+        {key:'edu2_degree', label:'Degree / Major',  type:'text'},
+        {key:'edu2_grad',   label:'Graduation Date', type:'text'},
+        {key:'edu2_gpa',    label:'GPA (optional)',  type:'text'},
+      ]},
+    ]
+  },
+  { id:'s5', tab:'Skills', title:'5. Skills & Qualifications',
+    groups:[{fields:[
+      {key:'tech_skills',    label:'Technical Skills (tools, languages)',  type:'textarea', full:true},
+      {key:'soft_skills',    label:'Soft Skills',                          type:'textarea', full:true},
+      {key:'certifications', label:'Licenses / Certifications',            type:'textarea', full:true},
+    ]}]
+  },
+  { id:'s6', tab:'Screening', title:'6. Screening Questions',
+    groups:[{fields:[
+      {key:'why_company',   label:'Why do you want to work here?',             type:'textarea', full:true},
+      {key:'project_desc',  label:'Describe a relevant project or experience', type:'textarea', full:true},
+      {key:'role_specific', label:'Role-specific answer (if applicable)',      type:'textarea', full:true},
+    ]}]
+  },
+  { id:'s7', tab:'Portfolio', title:'7. Portfolio / Work Samples',
+    groups:[{fields:[
+      {key:'portfolio_link1', label:'Link 1 (GitHub / personal site)',  type:'url'},
+      {key:'portfolio_link2', label:'Link 2 (project / article)',       type:'url'},
+      {key:'portfolio_notes', label:'Notes on work samples',            type:'textarea', full:true},
+    ]}]
+  },
+  { id:'s8', tab:'References', title:'8. References',
+    groups:[
+      {label:'Reference 1', fields:[
+        {key:'ref1_name',  label:'Name',  type:'text'},
+        {key:'ref1_title', label:'Title', type:'text'},
+        {key:'ref1_email', label:'Email', type:'email'},
+        {key:'ref1_phone', label:'Phone', type:'tel'},
+      ]},
+      {label:'Reference 2', fields:[
+        {key:'ref2_name',  label:'Name',  type:'text'},
+        {key:'ref2_title', label:'Title', type:'text'},
+        {key:'ref2_email', label:'Email', type:'email'},
+        {key:'ref2_phone', label:'Phone', type:'tel'},
+      ]},
+      {label:'Reference 3', fields:[
+        {key:'ref3_name',  label:'Name',  type:'text'},
+        {key:'ref3_title', label:'Title', type:'text'},
+        {key:'ref3_email', label:'Email', type:'email'},
+        {key:'ref3_phone', label:'Phone', type:'tel'},
+      ]},
+    ]
+  },
+  { id:'s9', tab:'EEO (Optional)', title:'9. Equal Employment Opportunity (Optional)',
+    groups:[{fields:[
+      {key:'gender',         label:'Gender (optional)',          type:'text'},
+      {key:'ethnicity',      label:'Race / Ethnicity (optional)',type:'text'},
+      {key:'veteran_status', label:'Veteran Status',             type:'select',
+       options:['Prefer not to say','Not a veteran','Veteran','Active duty']},
+      {key:'disability',     label:'Disability Status',          type:'select',
+       options:['Prefer not to say','No disability','Yes, disability']},
+    ]}]
+  },
+  { id:'s10', tab:'Compliance', title:'10. Background & Compliance',
+    groups:[{fields:[
+      {key:'background_check', label:'Consent to background check?',      type:'select', options:['Yes','No']},
+      {key:'criminal_history', label:'Any criminal history to disclose?', type:'select', options:['No','Yes – will discuss']},
+      {key:'drug_screening',   label:'Drug screening acknowledgment',      type:'select', options:['Acknowledged','Not applicable']},
+    ]}]
+  },
+  { id:'s11', tab:'Compensation', title:'11. Compensation Expectations',
+    groups:[{fields:[
+      {key:'desired_salary', label:'Desired Salary Range',       type:'text'},
+      {key:'current_salary', label:'Current Salary (optional)',  type:'text'},
+      {key:'comp_notes',     label:'Compensation Notes',         type:'textarea', full:true},
+    ]}]
+  },
+  { id:'s12', tab:'Assessments', title:'12. Assessments',
+    groups:[{fields:[
+      {key:'assessment_notes', label:'Assessment experience / notes', type:'textarea', full:true},
+    ]}]
+  },
+];
+
+let _profBuilt = false;
+let _profData  = {};
+
+function _buildProfileUI(){
+  if(_profBuilt) return;
+  _profBuilt = true;
+
+  const tabsEl = document.getElementById('prof-tabs');
+  const secsEl = document.getElementById('prof-sections');
+
+  PROF_SECTIONS.forEach((sec, idx) => {
+    // Tab
+    const tab = document.createElement('button');
+    tab.className = 'prof-tab' + (idx===0?' active':'');
+    tab.textContent = sec.tab;
+    tab.dataset.sec = sec.id;
+    tab.onclick = () => {
+      document.querySelectorAll('.prof-tab').forEach(t=>t.classList.remove('active'));
+      document.querySelectorAll('.prof-section').forEach(s=>s.classList.remove('active'));
+      tab.classList.add('active');
+      document.getElementById(sec.id).classList.add('active');
+    };
+    tabsEl.appendChild(tab);
+
+    // Section panel
+    const panel = document.createElement('div');
+    panel.className = 'prof-section' + (idx===0?' active':'');
+    panel.id = sec.id;
+
+    let html = `<div class="prof-sec-title">${sec.title}</div>`;
+    sec.groups.forEach(grp => {
+      if(grp.label) html += `<div class="prof-group"><span class="prof-group-label">${grp.label}</span>`;
+      else html += `<div class="prof-group">`;
+      html += `<div class="prof-grid${grp.fields.every(f=>f.full)?'':''}" style="display:grid;grid-template-columns:1fr 1fr;gap:10px">`;
+      grp.fields.forEach(f => {
+        const isFullWidth = f.full || f.type==='textarea';
+        html += `<div class="prof-field" style="${isFullWidth?'grid-column:1/-1':''}">`;
+        html += `<label for="pf_${f.key}">${f.label}</label>`;
+        if(f.type==='textarea'){
+          html += `<textarea id="pf_${f.key}" placeholder="${f.label}…"></textarea>`;
+        } else if(f.type==='select'){
+          html += `<select id="pf_${f.key}">`;
+          f.options.forEach(o => html += `<option value="${esc(o)}">${esc(o)}</option>`);
+          html += `</select>`;
+        } else {
+          html += `<input type="${f.type}" id="pf_${f.key}" placeholder="${f.label}…"/>`;
+        }
+        html += `</div>`;
+      });
+      html += `</div></div>`;
+    });
+    panel.innerHTML = html;
+    secsEl.appendChild(panel);
+  });
+}
+
+function _collectAllFields(){
+  const data = {};
+  PROF_SECTIONS.forEach(sec => {
+    sec.groups.forEach(grp => {
+      grp.fields.forEach(f => {
+        const el = document.getElementById('pf_'+f.key);
+        if(el) data[f.key] = el.value;
+      });
+    });
+  });
+  return data;
+}
+
+function _populateFields(data){
+  PROF_SECTIONS.forEach(sec => {
+    sec.groups.forEach(grp => {
+      grp.fields.forEach(f => {
+        const el = document.getElementById('pf_'+f.key);
+        if(el && data[f.key] !== undefined) el.value = data[f.key];
+      });
+    });
+  });
+}
+
+function openProfileModal(){
+  _buildProfileUI();
+  // Load saved profile from server
+  fetch('/api/profile').then(r=>r.json()).then(d=>{
+    if(d.profile) _populateFields(d.profile);
+  }).catch(()=>{});
+  document.getElementById('prof-overlay').style.display='flex';
+}
+
+function closeProfileModal(){
+  document.getElementById('prof-overlay').style.display='none';
+}
+
+function saveProfile(){
+  const data = _collectAllFields();
+  fetch('/api/profile',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(data),
+  }).then(r=>r.json()).then(d=>{
+    const note = document.getElementById('prof-save-note');
+    note.style.display='inline';
+    setTimeout(()=>note.style.display='none', 2500);
+  }).catch(err=>alert('Save failed: '+err));
+}
+
+function exportProfile(fmt){
+  // Save first, then download
+  const data = _collectAllFields();
+  fetch('/api/profile',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(data),
+  }).then(()=>{
+    window.location.href = `/api/profile/export/${fmt}`;
+  }).catch(()=>{
+    window.location.href = `/api/profile/export/${fmt}`;
   });
 }
 

@@ -4,3 +4,4 @@ openpyxl
 requests
 pypdf
 python-docx
+fpdf2
