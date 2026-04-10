@@ -232,7 +232,7 @@ Score 0-100 where 100 = perfect match.
 
 
 # ── Background: Refresh ────────────────────────────────────────────────────────
-def _do_refresh():
+def _do_refresh(max_jobs: int = 25):
     q = queue.Queue()
 
     def cb(event, data):
@@ -240,7 +240,7 @@ def _do_refresh():
 
     def worker():
         try:
-            run_fetch(db_path=DB_PATH, progress_callback=cb)
+            run_fetch(db_path=DB_PATH, progress_callback=cb, max_jobs=max_jobs)
         except Exception as exc:
             q.put(("error", str(exc)))
         finally:
@@ -375,13 +375,19 @@ def api_refresh():
         if _refresh_state["running"]:
             return jsonify({"error": "Refresh already running"}), 409
         _refresh_state.update({"running": True, "progress": [], "stats": None, "error": None})
-    return jsonify({"status": "started"})
+    body     = request.get_json(force=True, silent=True) or {}
+    max_jobs = int(body.get("max_jobs", 25))
+    max_jobs = max_jobs if max_jobs in (25, 50, 100, 200) else 25
+    _refresh_state["max_jobs"] = max_jobs
+    return jsonify({"status": "started", "max_jobs": max_jobs})
 
 
 @app.route("/api/refresh/stream")
 def api_refresh_stream():
     def generate():
-        q    = _do_refresh()
+        with _state_lock:
+            max_jobs = _refresh_state.get("max_jobs", 25)
+        q    = _do_refresh(max_jobs=max_jobs)
         done = False
         while not done:
             try:
@@ -925,6 +931,8 @@ header{
 .hbtn-purple{background:var(--purple);color:#fff;border-color:var(--purple)}
 .hbtn-purple:hover{filter:brightness(1.1)}
 .hbtn:disabled{opacity:.5;cursor:not-allowed}
+.hdr-limit-sel{padding:6px 8px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--muted);font-size:.8rem;outline:none;cursor:pointer;transition:border-color .15s}
+.hdr-limit-sel:focus,.hdr-limit-sel:hover{border-color:var(--accent);color:var(--text)}
 .spin{display:inline-block;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 
@@ -1093,6 +1101,12 @@ header{
     <span class="last-upd" id="last-upd">Updated {{ last_updated }}</span>
 
     <!-- Refresh -->
+    <select class="hdr-limit-sel" id="refresh-limit" title="Jobs per feed">
+      <option value="25">25/feed</option>
+      <option value="50">50/feed</option>
+      <option value="100">100/feed</option>
+      <option value="200">200/feed</option>
+    </select>
     <button class="hbtn hbtn-outline" id="refresh-btn" onclick="startRefresh()">
       <span id="refresh-icon">⟳</span> Refresh Data
     </button>
@@ -1440,17 +1454,18 @@ function ppFill(pct){document.getElementById('pp-fill').style.width=pct+'%'}
 // ── Refresh ───────────────────────────────────────────────────────────────────
 function startRefresh(){
   const btn=document.getElementById('refresh-btn');
+  const maxJobs=parseInt(document.getElementById('refresh-limit').value||'25');
   btn.disabled=true;
   document.getElementById('refresh-icon').className='spin';
-  ppShow('Refreshing RSS feeds…');
+  ppShow(`Refreshing RSS feeds (${maxJobs}/feed)…`);
 
-  fetch('/api/refresh',{method:'POST'}).then(r=>r.json()).then(d=>{
+  fetch('/api/refresh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_jobs:maxJobs})}).then(r=>r.json()).then(d=>{
     if(d.error){ppLog('Error: '+d.error,'err');btn.disabled=false;document.getElementById('refresh-icon').className='';return}
     const es=new EventSource('/api/refresh/stream');
     es.onmessage=e=>{
       const msg=JSON.parse(e.data);
       if(msg.type==='heartbeat') return;
-      if(msg.type==='start'){ppLog(`Found ${msg.data.total} feeds`,'info')}
+      if(msg.type==='start'){ppLog(`Found ${msg.data.total} feeds — fetching up to ${msg.data.max_jobs} jobs each`,'info')}
       else if(msg.type==='feed'){
         const d=msg.data;
         const pct=Math.round((d.index/d.total)*100);

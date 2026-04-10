@@ -156,7 +156,7 @@ def parse_date(entry) -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def fetch_feed(feed_meta: dict) -> list[dict]:
+def fetch_feed(feed_meta: dict, max_jobs: int = MAX_JOBS) -> list[dict]:
     url       = feed_meta["url"]
     source    = feed_meta["source"]
     feed_name = feed_meta["feed_name"]
@@ -170,7 +170,7 @@ def fetch_feed(feed_meta: dict) -> list[dict]:
     parsed = feedparser.parse(response.content)
     jobs   = []
 
-    for entry in parsed.entries[:MAX_JOBS]:
+    for entry in parsed.entries[:max_jobs]:
         title = (getattr(entry, "title", "") or "").strip() or "Untitled"
         link  = (getattr(entry, "link",  "") or "").strip()
         if not link:
@@ -202,7 +202,7 @@ def fetch_feed(feed_meta: dict) -> list[dict]:
 
 
 # ── Exported run_fetch ─────────────────────────────────────────────────────────
-def run_fetch(db_path: str = DB_PATH, progress_callback=None) -> dict:
+def run_fetch(db_path: str = DB_PATH, progress_callback=None, max_jobs: int = MAX_JOBS) -> dict:
     """
     Fetch all feeds and store to db_path.
     progress_callback(event_type, data) is called for each step:
@@ -214,7 +214,7 @@ def run_fetch(db_path: str = DB_PATH, progress_callback=None) -> dict:
     """
     feeds = load_feeds(XLSX_PATH)
     if progress_callback:
-        progress_callback("start", {"total": len(feeds)})
+        progress_callback("start", {"total": len(feeds), "max_jobs": max_jobs})
 
     conn = sqlite3.connect(db_path)
     init_db(conn)
@@ -224,7 +224,7 @@ def run_fetch(db_path: str = DB_PATH, progress_callback=None) -> dict:
     for i, feed in enumerate(feeds, 1):
         stats["attempted"] += 1
         try:
-            jobs = fetch_feed(feed)
+            jobs = fetch_feed(feed, max_jobs=max_jobs)
             for job in jobs:
                 upsert_job(conn, job)
             conn.commit()
